@@ -1,0 +1,47 @@
+{
+  "uid": "demo-pod-001",
+  "generation": 1,
+  "name": "handoff-demo",
+  "termination_budget": "3s",
+  "containers": [
+    {
+      "name": "prepare",
+      "role": "init",
+      "command": ["sh", "-c", "echo prepared; exit 0"]
+    },
+    {
+      "name": "proxy",
+      "role": "native-sidecar",
+      "command": ["sh", "-c", "trap 'exit 0' TERM; echo proxy-up; while :; do sleep 1; done"],
+      "depends_on": ["prepare"],
+      "startup_probe": {
+        "kind": "always",
+        "period": "10ms",
+        "timeout": "100ms",
+        "success_threshold": 1,
+        "failure_threshold": 3
+      },
+      "stop_weight": 2
+    },
+    {
+      "name": "configure",
+      "role": "init",
+      "command": ["sh", "-c", "echo configured; exit 0"],
+      "depends_on": ["proxy"]
+    },
+    {
+      "name": "app",
+      "role": "app",
+      "command": ["sh", "-c", "echo app-start; sleep 0.1; echo app-done"],
+      "depends_on": ["configure", "proxy"],
+      "stop_weight": 1
+    },
+    {
+      "name": "logshipper",
+      "role": "sidecar",
+      "command": ["sh", "-c", "trap 'exit 0' TERM; echo shipper-up; while :; do sleep 1; done"],
+      "depends_on": ["configure"],
+      "stop_weight": 1
+    }
+  ]
+}
