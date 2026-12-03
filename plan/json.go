@@ -105,6 +105,19 @@ func Decode(r io.Reader) (Spec, error) {
 }
 
 func Encode(w io.Writer, s Spec) error {
+	// Normalize so a spec round-trips to the same digest: unspecified probe
+	// defaults are part of the effective policy (see ProbePolicy.Normalize).
+	s = s.Clone()
+	for i := range s.Containers {
+		if s.Containers[i].StartupProbe != nil {
+			p := s.Containers[i].StartupProbe.Normalize()
+			s.Containers[i].StartupProbe = &p
+		}
+		if s.Containers[i].ReadinessProbe != nil {
+			p := s.Containers[i].ReadinessProbe.Normalize()
+			s.Containers[i].ReadinessProbe = &p
+		}
+	}
 	if err := Validate(s); err != nil {
 		return err
 	}

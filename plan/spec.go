@@ -126,6 +126,16 @@ func (s Spec) Digest() (string, error) {
 	canonical := s.Clone()
 	for i := range canonical.Containers {
 		sort.Strings(canonical.Containers[i].DependsOn)
+		// Probe defaults are part of the effective policy; hash them so a spec
+		// and its encoded, re-decoded form share a digest.
+		if canonical.Containers[i].StartupProbe != nil {
+			p := canonical.Containers[i].StartupProbe.Normalize()
+			canonical.Containers[i].StartupProbe = &p
+		}
+		if canonical.Containers[i].ReadinessProbe != nil {
+			p := canonical.Containers[i].ReadinessProbe.Normalize()
+			canonical.Containers[i].ReadinessProbe = &p
+		}
 	}
 	sort.Slice(canonical.Containers, func(i, j int) bool { return canonical.Containers[i].Name < canonical.Containers[j].Name })
 	b, err := json.Marshal(canonical)

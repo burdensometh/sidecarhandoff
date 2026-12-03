@@ -82,7 +82,7 @@ func OpenRun(dir string) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, err := state.NewPod(spec, time.Unix(0, 0).UTC())
+	base, err := state.NewReplayBase(spec, time.Unix(0, 0).UTC())
 	if err != nil {
 		opened.Ledger.Close()
 		return nil, err

@@ -64,22 +64,34 @@ type ExitReceipt struct {
 }
 
 type ContainerState struct {
-	Name       string         `json:"name"`
-	Role       plan.Role      `json:"role"`
-	Phase      ContainerPhase `json:"phase"`
-	Attempt    int64          `json:"attempt"`
-	PID        int            `json:"pid,omitempty"`
-	StartedAt  time.Time      `json:"started_at,omitempty"`
-	ReadyAt    time.Time      `json:"ready_at,omitempty"`
-	StoppedAt  time.Time      `json:"stopped_at,omitempty"`
-	Probes     ProbeCounters  `json:"probes"`
-	LastExit   *ExitReceipt   `json:"last_exit,omitempty"`
-	RestartDue time.Time      `json:"restart_due,omitempty"`
-	StopReason string         `json:"stop_reason,omitempty"`
+	Name    string         `json:"name"`
+	Role    plan.Role      `json:"role"`
+	Phase   ContainerPhase `json:"phase"`
+	Attempt int64          `json:"attempt"`
+	// IdentityGeneration is the pod generation carried by the current attempt.
+	// A process retained across a handoff keeps its original generation even
+	// though PodState.Generation has advanced; replacements and adoptions take
+	// the generation handed off to.
+	IdentityGeneration int64         `json:"identity_generation,omitempty"`
+	PID                int           `json:"pid,omitempty"`
+	StartedAt          time.Time     `json:"started_at,omitempty"`
+	ReadyAt            time.Time     `json:"ready_at,omitempty"`
+	StoppedAt          time.Time     `json:"stopped_at,omitempty"`
+	Probes             ProbeCounters `json:"probes"`
+	LastExit           *ExitReceipt  `json:"last_exit,omitempty"`
+	RestartDue         time.Time     `json:"restart_due,omitempty"`
+	StopReason         string        `json:"stop_reason,omitempty"`
+}
+
+func (c ContainerState) identityGeneration(p *PodState) int64 {
+	if c.IdentityGeneration > 0 {
+		return c.IdentityGeneration
+	}
+	return p.Generation
 }
 
 func (c ContainerState) Identity(p *PodState) Identity {
-	return Identity{PodUID: p.UID, PodGeneration: p.Generation, Container: c.Name, Attempt: c.Attempt}
+	return Identity{PodUID: p.UID, PodGeneration: c.identityGeneration(p), Container: c.Name, Attempt: c.Attempt}
 }
 
 type PodState struct {
@@ -94,6 +106,11 @@ type PodState struct {
 	UpdatedAt           time.Time                  `json:"updated_at"`
 	TerminationDeadline time.Time                  `json:"termination_deadline,omitempty"`
 	Failure             string                     `json:"failure,omitempty"`
+	// Replaying marks a state being rebuilt from its ledger. Events then seed
+	// per-container identity generations and structural changes, since the
+	// skeleton may have been built from a later-generation spec. It is never
+	// persisted and is cleared once replay completes.
+	Replaying bool `json:"-"`
 }
 
 func NewPod(spec plan.Spec, now time.Time) (*PodState, error) {
@@ -106,7 +123,22 @@ func NewPod(spec plan.Spec, now time.Time) (*PodState, error) {
 	}
 	p := &PodState{UID: spec.UID, Generation: spec.Generation, Name: spec.Name, SpecDigest: digest, Phase: PodPending, Containers: map[string]*ContainerState{}, CreatedAt: now, UpdatedAt: now}
 	for _, c := range spec.Containers {
-		p.Containers[c.Name] = &ContainerState{Name: c.Name, Role: c.Role, Phase: ContainerWaiting}
+		p.Containers[c.Name] = &ContainerState{Name: c.Name, Role: c.Role, Phase: ContainerWaiting, IdentityGeneration: spec.Generation}
+	}
+	return p, nil
+}
+
+// NewReplayBase builds the starting point for ledger replay. Container slots
+// carry no identity generation until an attempt-started event establishes it,
+// and handoff events own structural changes.
+func NewReplayBase(spec plan.Spec, now time.Time) (*PodState, error) {
+	p, err := NewPod(spec, now)
+	if err != nil {
+		return nil, err
+	}
+	p.Replaying = true
+	for _, c := range p.Containers {
+		c.IdentityGeneration = 0
 	}
 	return p, nil
 }
@@ -189,6 +221,9 @@ func (p *PodState) Validate() error {
 		}
 		if c.Phase == ContainerTerminated && c.PID != 0 {
 			return fmt.Errorf("terminated container %s retains pid", name)
+		}
+		if c.IdentityGeneration > p.Generation {
+			return fmt.Errorf("container %s carries future generation %d", name, c.IdentityGeneration)
 		}
 	}
 	return nil

@@ -98,6 +98,12 @@ func CheckInvariants(spec plan.Spec, p *PodState) []InvariantIssue {
 		if decl.Role != c.Role {
 			out = append(out, InvariantIssue{Container: name, Code: "role-drift", Detail: fmt.Sprintf("spec=%s state=%s", decl.Role, c.Role)})
 		}
+		if c.Attempt > 0 && c.IdentityGeneration == 0 {
+			out = append(out, InvariantIssue{Container: name, Code: "missing-identity-generation", Detail: string(c.Phase)})
+		}
+		if c.IdentityGeneration > p.Generation {
+			out = append(out, InvariantIssue{Container: name, Code: "future-identity-generation", Detail: fmt.Sprintf("identity=%d pod=%d", c.IdentityGeneration, p.Generation)})
+		}
 		if (c.Phase == ContainerRunning || c.Phase == ContainerReady || c.Phase == ContainerStopping) && c.PID == 0 {
 			out = append(out, InvariantIssue{Container: name, Code: "live-without-pid", Detail: string(c.Phase)})
 		}
@@ -105,7 +111,12 @@ func CheckInvariants(spec plan.Spec, p *PodState) []InvariantIssue {
 			out = append(out, InvariantIssue{Container: name, Code: "classic-init-ready", Detail: "classic init must terminate successfully instead of remaining ready"})
 		}
 		if c.LastExit != nil && c.LastExit.Identity.Attempt != c.Attempt {
-			out = append(out, InvariantIssue{Container: name, Code: "foreign-exit", Detail: c.LastExit.Identity.String()})
+			// A handoff retains the retired attempt's receipt as a historical
+			// fact under its own generation; only same-generation mismatches
+			// are genuine foreign receipts.
+			if c.LastExit.Identity.PodGeneration == c.identityGeneration(p) {
+				out = append(out, InvariantIssue{Container: name, Code: "foreign-exit", Detail: c.LastExit.Identity.String()})
+			}
 		}
 	}
 	for name := range idx {

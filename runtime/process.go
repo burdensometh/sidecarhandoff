@@ -154,6 +154,12 @@ type SimStarter struct {
 	Processes map[string]*SimProcess
 	Fail      map[string]error
 	Now       func() time.Time
+	// AutoExit makes started classic init processes complete with code zero
+	// immediately, matching their one-shot lifecycle in tests.
+	AutoExit bool
+	// Immortal names containers whose sim process ignores both TERM and KILL,
+	// so a retire grace window can genuinely elapse.
+	Immortal map[string]bool
 }
 
 func (s *SimStarter) Start(ctx context.Context, id state.Identity, c plan.Container, out io.Writer) (Process, error) {
@@ -174,17 +180,24 @@ func (s *SimStarter) Start(ctx context.Context, id state.Identity, c plan.Contai
 		s.Processes = map[string]*SimProcess{}
 	}
 	s.Processes[id.String()] = p
+	if s.AutoExit && c.Role == plan.RoleInit {
+		go p.Finish(0)
+	}
+	if s.Immortal[c.Name] {
+		p.Immortal = true
+	}
 	return p, nil
 }
 
 type SimProcess struct {
-	id      state.Identity
-	pid     int
-	done    chan state.ExitReceipt
-	mu      sync.Mutex
-	closed  bool
-	Signals []string
-	now     func() time.Time
+	id       state.Identity
+	pid      int
+	done     chan state.ExitReceipt
+	mu       sync.Mutex
+	closed   bool
+	Immortal bool
+	Signals  []string
+	now      func() time.Time
 }
 
 func (p *SimProcess) Identity() state.Identity       { return p.id }
@@ -197,6 +210,10 @@ func (p *SimProcess) Signal(s string) error {
 		return os.ErrProcessDone
 	}
 	p.Signals = append(p.Signals, s)
+	if (s == "TERM" || s == "SIGTERM") && !p.Immortal {
+		// Model a cooperative process honoring the handoff stop signal.
+		p.finishLocked(0, "TERM")
+	}
 	return nil
 }
 func (p *SimProcess) Kill() error {
@@ -206,7 +223,9 @@ func (p *SimProcess) Kill() error {
 		return os.ErrProcessDone
 	}
 	p.Signals = append(p.Signals, "KILL")
-	p.finishLocked(137, "KILL")
+	if !p.Immortal {
+		p.finishLocked(137, "KILL")
+	}
 	return nil
 }
 func (p *SimProcess) Finish(code int) { p.mu.Lock(); defer p.mu.Unlock(); p.finishLocked(code, "") }

@@ -34,6 +34,8 @@ func run(args []string) error {
 		return planCmd(args[1:])
 	case "run":
 		return runCmd(args[1:])
+	case "handoff":
+		return handoffCmd(args[1:])
 	case "inspect", "replay":
 		return inspectCmd(args[1:])
 	case "workload":
@@ -45,7 +47,7 @@ func run(args []string) error {
 	}
 }
 func usage() error {
-	fmt.Fprintln(os.Stderr, "usage: sidecarhandoff <plan|run|inspect|replay|workload> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: sidecarhandoff <plan|run|handoff|inspect|replay|workload> [flags]")
 	return nil
 }
 
@@ -84,6 +86,7 @@ func runCmd(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	path := fs.String("spec", "", "pod spec JSON")
 	dir := fs.String("dir", "", "run directory")
+	resume := fs.Bool("resume", false, "reopen an existing run directory and recover it")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -94,9 +97,15 @@ func runCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	r, err := records.CreateRun(*dir, s, time.Now().UTC())
-	if err != nil {
-		return err
+	var r *records.Run
+	if *resume {
+		if r, err = records.OpenRun(*dir); err != nil {
+			return err
+		}
+	} else {
+		if r, err = records.CreateRun(*dir, s, time.Now().UTC()); err != nil {
+			return err
+		}
 	}
 	defer r.Close()
 	log, err := os.OpenFile(filepath.Join(*dir, "process.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -110,11 +119,26 @@ func runCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	started, err := c.StartEligible(ctx)
-	if err != nil {
-		return err
+	if *resume {
+		// Reopen: orphan handles are marked lost, then any durable handoff plan
+		// is resumed with its recorded keep/replace/add/remove partition.
+		started, rErr := c.Recover(ctx)
+		if rErr != nil {
+			return rErr
+		}
+		fmt.Fprintf(os.Stderr, "recovered and started %v\n", started)
+	} else {
+		started, err := c.StartEligible(ctx)
+		if err != nil {
+			return err
+		}
+		if resumed, rErr := c.ResumePendingHandoff(ctx); rErr != nil {
+			return rErr
+		} else if resumed {
+			fmt.Fprintln(os.Stderr, "resumed a pending generation handoff")
+		}
+		fmt.Fprintf(os.Stderr, "started %v\n", started)
 	}
-	fmt.Fprintf(os.Stderr, "started %v\n", started)
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -123,6 +147,11 @@ func runCmd(args []string) error {
 			_, err = c.Shutdown(context.Background(), "signal")
 			return err
 		case <-tick.C:
+			if applied, rev, hErr := c.ApplyHandoffRequest(ctx); hErr != nil {
+				fmt.Fprintf(os.Stderr, "handoff request failed: %v\n", hErr)
+			} else if applied && rev != nil {
+				fmt.Fprintf(os.Stderr, "handed off to generation %d\n", rev.ToGeneration)
+			}
 			more, e := c.StartEligible(ctx)
 			if e != nil {
 				return e
@@ -135,6 +164,29 @@ func runCmd(args []string) error {
 			}
 		}
 	}
+}
+
+func handoffCmd(args []string) error {
+	fs := flag.NewFlagSet("handoff", flag.ContinueOnError)
+	specPath := fs.String("spec", "", "new pod spec JSON (higher generation)")
+	dir := fs.String("dir", "", "run directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *specPath == "" || *dir == "" {
+		return errors.New("-spec and -dir are required")
+	}
+	next, err := loadSpec(*specPath)
+	if err != nil {
+		return err
+	}
+	// The running coordinator owns the process handles; depositing the spec
+	// lets it perform the handoff in process on its next tick.
+	if err = records.DepositHandoffRequest(*dir, next); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "handoff request for generation %d deposited at %s\n", next.Generation, records.HandoffRequestPath(*dir))
+	return nil
 }
 
 func inspectCmd(args []string) error {

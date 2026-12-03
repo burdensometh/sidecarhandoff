@@ -183,6 +183,7 @@ func Replay(initial *state.PodState, events []state.Event) (*state.PodState, err
 			return nil, fmt.Errorf("replay event %d: %w", e.Sequence, err)
 		}
 	}
+	p.Replaying = false
 	return p, nil
 }
 

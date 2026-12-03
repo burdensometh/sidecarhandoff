@@ -13,8 +13,13 @@ import (
 type Controller struct {
 	Scheduler Scheduler
 	Machine   *state.Machine
-	mu        sync.Mutex
-	active    map[string]context.CancelFunc
+	// Lock, when set, is held for every Machine mutation from a probe
+	// goroutine. The runtime coordinator supplies its own mutex so probe
+	// observations cannot race orchestration on the same PodState.
+	Lock   func()
+	Unlock func()
+	mu     sync.Mutex
+	active map[string]context.CancelFunc
 }
 
 func (c *Controller) key(id state.Identity, kind string) string { return id.String() + "/" + kind }
@@ -53,11 +58,15 @@ func (c *Controller) Start(ctx context.Context, id state.Identity, kind string, 
 			if err != nil {
 				return
 			}
-			c.mu.Lock()
+			if c.Lock != nil {
+				c.Lock()
+			}
 			m := c.Machine
 			cur, curErr := m.Pod.CurrentIdentity(id.Container)
 			if curErr != nil || cur != id {
-				c.mu.Unlock()
+				if c.Unlock != nil {
+					c.Unlock()
+				}
 				return
 			}
 			container := m.Pod.Containers[id.Container]
@@ -66,7 +75,9 @@ func (c *Controller) Start(ctx context.Context, id state.Identity, kind string, 
 			if err == nil && verdict.Ready {
 				err = m.Ready(id)
 			}
-			c.mu.Unlock()
+			if c.Unlock != nil {
+				c.Unlock()
+			}
 			if err != nil {
 				return
 			}
