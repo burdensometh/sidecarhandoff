@@ -75,6 +75,10 @@ func (c *Coordinator) StartEligible(ctx context.Context) ([]string, error) {
 			id := state.Identity{PodUID: c.Machine.Pod.UID, PodGeneration: c.Machine.Pod.Generation, Container: name, Attempt: cs.Attempt + 1}
 			proc, err := c.Starter.Start(ctx, id, container, c.Output)
 			if err != nil {
+				// Starting the replacement failed. The container stays lost: the
+				// original lost fact is preserved in the ledger and the phase is
+				// still ContainerLost, so a later retry will start a fresh attempt
+				// but never a second process for an attempt already running.
 				return started, fmt.Errorf("start %s: %w", name, err)
 			}
 			actual, err := c.Machine.Start(name, proc.PID())
@@ -144,11 +148,21 @@ func (c *Coordinator) watch(ctx context.Context, p Process, spec plan.Container)
 		}
 		c.mu.Lock()
 		current, err := c.Machine.Pod.CurrentIdentity(receipt.Identity.Container)
-		if err != nil || current != receipt.Identity {
+		if err != nil {
 			c.mu.Unlock()
 			return
 		}
-		receipt.Expected = c.Machine.Pod.Containers[spec.Name].Phase == state.ContainerStopping
+		cs := c.Machine.Pod.Containers[spec.Name]
+		if current != receipt.Identity || cs.Phase == state.ContainerLost {
+			// The receipt belongs to a superseded or already-lost attempt. It
+			// only completes the historical record; it must not terminate,
+			// restart, or otherwise disturb the current attempt.
+			_ = c.Machine.LateExit(receipt)
+			c.sync()
+			c.mu.Unlock()
+			return
+		}
+		receipt.Expected = cs.Phase == state.ContainerStopping
 		if err = c.Machine.Exit(receipt); err != nil {
 			c.mu.Unlock()
 			return
@@ -217,22 +231,46 @@ func (c *Coordinator) Shutdown(ctx context.Context, reason string) ([]terminate.
 	return results, runErr
 }
 
+// Recover reconciles a coordinator that has been reopened from records only.
+// A resident container whose attempt is still recorded as live but for which
+// this coordinator holds no process handle has no exit receipt and cannot be
+// supervised anymore: it is declared lost and a replacement attempt may be
+// started. Containers this coordinator already supervises are left untouched,
+// so running Recover repeatedly cannot spawn a second process for an attempt.
+// A classic init that already terminated successfully is never restarted.
 func (c *Coordinator) Recover(ctx context.Context) ([]string, error) {
 	c.mu.Lock()
-	for _, cs := range c.Machine.Pod.Containers {
-		if (cs.Phase == state.ContainerRunning || cs.Phase == state.ContainerReady || cs.Phase == state.ContainerStopping) && cs.PID != 0 {
-			id := cs.Identity(c.Machine.Pod)
-			e, _ := state.NewEvent(c.Clock.Now(), state.EventAttemptLost, map[string]any{"reason": "coordinator-reopened-without-handle"})
-			e.Identity = &id
-			if err := c.Machine.Commit(e); err != nil {
-				c.mu.Unlock()
-				return nil, err
-			}
+	for _, name := range c.Machine.Pod.Names() {
+		cs := c.Machine.Pod.Containers[name]
+		if !liveAttempt(cs) {
+			continue
+		}
+		if _, ok := c.Handles[name]; ok {
+			continue
+		}
+		id := cs.Identity(c.Machine.Pod)
+		e, _ := state.NewEvent(c.Clock.Now(), state.EventAttemptLost, map[string]any{"reason": "coordinator-reopened-without-handle"})
+		e.Identity = &id
+		if err := c.Machine.Commit(e); err != nil {
+			c.mu.Unlock()
+			return nil, err
 		}
 	}
 	c.sync()
 	c.mu.Unlock()
 	return c.StartEligible(ctx)
+}
+
+func liveAttempt(cs *state.ContainerState) bool {
+	if cs == nil {
+		return false
+	}
+	switch cs.Phase {
+	case state.ContainerRunning, state.ContainerReady, state.ContainerStopping:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Coordinator) Status() []byte {

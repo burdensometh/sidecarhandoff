@@ -64,18 +64,22 @@ type ExitReceipt struct {
 }
 
 type ContainerState struct {
-	Name       string         `json:"name"`
-	Role       plan.Role      `json:"role"`
-	Phase      ContainerPhase `json:"phase"`
-	Attempt    int64          `json:"attempt"`
-	PID        int            `json:"pid,omitempty"`
-	StartedAt  time.Time      `json:"started_at,omitempty"`
-	ReadyAt    time.Time      `json:"ready_at,omitempty"`
-	StoppedAt  time.Time      `json:"stopped_at,omitempty"`
-	Probes     ProbeCounters  `json:"probes"`
-	LastExit   *ExitReceipt   `json:"last_exit,omitempty"`
-	RestartDue time.Time      `json:"restart_due,omitempty"`
-	StopReason string         `json:"stop_reason,omitempty"`
+	Name      string         `json:"name"`
+	Role      plan.Role      `json:"role"`
+	Phase     ContainerPhase `json:"phase"`
+	Attempt   int64          `json:"attempt"`
+	PID       int            `json:"pid,omitempty"`
+	StartedAt time.Time      `json:"started_at,omitempty"`
+	ReadyAt   time.Time      `json:"ready_at,omitempty"`
+	StoppedAt time.Time      `json:"stopped_at,omitempty"`
+	Probes    ProbeCounters  `json:"probes"`
+	LastExit  *ExitReceipt   `json:"last_exit,omitempty"`
+	// History holds exit receipts for superseded attempts. A receipt may arrive
+	// after the coordinator has already given up on an attempt and moved on; it
+	// is retained as history but never mutates the current attempt.
+	History    []ExitReceipt `json:"history,omitempty"`
+	RestartDue time.Time     `json:"restart_due,omitempty"`
+	StopReason string        `json:"stop_reason,omitempty"`
 }
 
 func (c ContainerState) Identity(p *PodState) Identity {
@@ -122,6 +126,9 @@ func (p *PodState) Clone() *PodState {
 		if v.LastExit != nil {
 			e := *v.LastExit
 			c.LastExit = &e
+		}
+		if v.History != nil {
+			c.History = append([]ExitReceipt(nil), v.History...)
 		}
 		o.Containers[k] = &c
 	}
@@ -186,6 +193,17 @@ func (p *PodState) Validate() error {
 		}
 		if c.LastExit != nil && c.LastExit.Identity.Container != name {
 			return fmt.Errorf("container %s has foreign exit receipt", name)
+		}
+		for _, h := range c.History {
+			if h.Identity.Container != name {
+				return fmt.Errorf("container %s has foreign history receipt", name)
+			}
+			if h.Identity.Attempt < 1 || h.Identity.Attempt > c.Attempt {
+				return fmt.Errorf("container %s has history receipt for unrecorded attempt %d", name, h.Identity.Attempt)
+			}
+			if h.Identity.Attempt == c.Attempt && c.Phase != ContainerLost {
+				return fmt.Errorf("container %s has late receipt for live attempt %d", name, h.Identity.Attempt)
+			}
 		}
 		if c.Phase == ContainerTerminated && c.PID != 0 {
 			return fmt.Errorf("terminated container %s retains pid", name)

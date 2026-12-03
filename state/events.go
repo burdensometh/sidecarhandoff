@@ -16,6 +16,7 @@ const (
 	EventContainerReady   EventType = "container-ready"
 	EventStopRequested    EventType = "stop-requested"
 	EventExitObserved     EventType = "exit-observed"
+	EventAttemptExitLate  EventType = "attempt-exit-late"
 	EventAttemptLost      EventType = "attempt-lost"
 	EventRestartScheduled EventType = "restart-scheduled"
 	EventDeadlineSet      EventType = "termination-deadline-set"
@@ -120,6 +121,9 @@ func Apply(p *PodState, e Event) error {
 		if e.Identity.Attempt != c.Attempt+1 {
 			return fmt.Errorf("attempt jump for %s", c.Name)
 		}
+		if c.Phase == ContainerTerminated && !c.Role.LongRunning() {
+			return fmt.Errorf("terminated init %s cannot be restarted", c.Name)
+		}
 		v, err := decode[StartPayload](e.Payload)
 		if err != nil {
 			return err
@@ -220,6 +224,40 @@ func Apply(p *PodState, e Event) error {
 		}
 		c.PID = 0
 		c.Phase = ContainerLost
+	case EventAttemptExitLate:
+		// A receipt for an attempt that is no longer current (the coordinator
+		// declared it lost and started a replacement). It is recorded for the
+		// historical record only: it must never terminate, restart, or otherwise
+		// disturb the current attempt.
+		c, err := container()
+		if err != nil {
+			return err
+		}
+		if e.Identity == nil {
+			return fmt.Errorf("late exit missing identity")
+		}
+		if e.Identity.PodUID != p.UID || e.Identity.PodGeneration != p.Generation || e.Identity.Container != c.Name {
+			return fmt.Errorf("late exit names foreign identity %s", e.Identity.String())
+		}
+		if e.Identity.Attempt > c.Attempt {
+			return fmt.Errorf("late exit for future attempt %s", e.Identity.String())
+		}
+		if e.Identity.Attempt == c.Attempt && c.Phase != ContainerLost {
+			return fmt.Errorf("late exit for current attempt %s", e.Identity.String())
+		}
+		v, err := decode[ExitReceipt](e.Payload)
+		if err != nil {
+			return err
+		}
+		if v.Identity != *e.Identity {
+			return fmt.Errorf("late exit payload identity mismatch")
+		}
+		for _, old := range c.History {
+			if old.Identity == v.Identity {
+				return fmt.Errorf("duplicate late exit for %s", v.Identity.String())
+			}
+		}
+		c.History = append(c.History, v)
 	case EventRestartScheduled:
 		c, err := container()
 		if err != nil {
@@ -342,7 +380,52 @@ func (m *Machine) Stop(id Identity, reason, signal string) error {
 	return m.Commit(e)
 }
 func (m *Machine) Exit(r ExitReceipt) error {
+	if m.Pod == nil {
+		return fmt.Errorf("machine has no pod")
+	}
+	c, ok := m.Pod.Containers[r.Identity.Container]
+	if !ok {
+		return fmt.Errorf("unknown container %s", r.Identity.Container)
+	}
+	if r.Identity.PodUID != m.Pod.UID || r.Identity.PodGeneration != m.Pod.Generation {
+		return fmt.Errorf("foreign exit identity %s", r.Identity.String())
+	}
+	current := c.Identity(m.Pod)
+	if r.Identity != current || c.Phase == ContainerLost {
+		// The receipt belongs to an attempt that has been superseded or
+		// declared lost. It can only be recorded as history; it must never
+		// terminate, restart, or otherwise affect the current attempt.
+		return m.LateExit(r)
+	}
 	e, err := NewEvent(r.ObservedAt, EventExitObserved, r)
+	if err != nil {
+		return err
+	}
+	e.Identity = &r.Identity
+	return m.Commit(e)
+}
+
+// LateExit records an exit receipt for a superseded attempt as history. It
+// is deliberately separate from Exit so that callers can state their intent
+// unambiguously.
+func (m *Machine) LateExit(r ExitReceipt) error {
+	if m.Pod == nil {
+		return fmt.Errorf("machine has no pod")
+	}
+	c, ok := m.Pod.Containers[r.Identity.Container]
+	if !ok {
+		return fmt.Errorf("unknown container %s", r.Identity.Container)
+	}
+	if r.Identity.PodUID != m.Pod.UID || r.Identity.PodGeneration != m.Pod.Generation {
+		return fmt.Errorf("foreign exit identity %s", r.Identity.String())
+	}
+	if r.Identity.Attempt < 1 || r.Identity.Attempt > c.Attempt {
+		return fmt.Errorf("late exit for attempt outside recorded range %s", r.Identity.String())
+	}
+	if r.Identity.Attempt == c.Attempt && c.Phase != ContainerLost {
+		return fmt.Errorf("late exit for live attempt %s", r.Identity.String())
+	}
+	e, err := NewEvent(r.ObservedAt, EventAttemptExitLate, r)
 	if err != nil {
 		return err
 	}

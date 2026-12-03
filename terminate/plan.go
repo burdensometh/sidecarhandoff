@@ -53,7 +53,7 @@ func Build(spec plan.Spec, pod *state.PodState, now time.Time) (ShutdownPlan, er
 	totalWeight := 0
 	for _, c := range spec.Containers {
 		s := pod.Containers[c.Name]
-		if c.Role.LongRunning() && s != nil && s.Attempt > 0 && s.Phase != state.ContainerTerminated {
+		if c.Role.LongRunning() && s != nil && s.Attempt > 0 && stoppable(s) {
 			w := c.StopWeight
 			if w <= 0 {
 				w = 1
@@ -72,7 +72,7 @@ func Build(spec plan.Spec, pod *state.PodState, now time.Time) (ShutdownPlan, er
 		for _, name := range wave.Containers {
 			c := idx[name]
 			s := pod.Containers[name]
-			if !c.Role.LongRunning() || s == nil || s.Attempt == 0 || s.Phase == state.ContainerTerminated {
+			if !c.Role.LongRunning() || s == nil || s.Attempt == 0 || !stoppable(s) {
 				continue
 			}
 			names = append(names, name)
@@ -114,6 +114,13 @@ func Build(spec plan.Spec, pod *state.PodState, now time.Time) (ShutdownPlan, er
 		result.Stops[i].HardDeadline = deadlineIfLastWave(result.Stops, i, deadline)
 	}
 	return result, nil
+}
+
+// stoppable reports whether the container currently has an attempt that a
+// shutdown should still signal. A terminated container is already gone, and a
+// lost attempt has no handle left in this coordinator.
+func stoppable(s *state.ContainerState) bool {
+	return s.Phase != state.ContainerTerminated && s.Phase != state.ContainerLost
 }
 
 func deadlineIfLastWave(stops []Stop, i int, deadline time.Time) time.Time {
