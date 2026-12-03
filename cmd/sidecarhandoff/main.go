@@ -16,6 +16,7 @@ import (
 	"sidecarhandoff/plan"
 	"sidecarhandoff/records"
 	shr "sidecarhandoff/runtime"
+	"sidecarhandoff/state"
 )
 
 func main() {
@@ -36,6 +37,8 @@ func run(args []string) error {
 		return runCmd(args[1:])
 	case "inspect", "replay":
 		return inspectCmd(args[1:])
+	case "migrate":
+		return migrateCmd(args[1:])
 	case "workload":
 		return workloadCmd(args[1:])
 	case "help", "-h", "--help":
@@ -45,7 +48,8 @@ func run(args []string) error {
 	}
 }
 func usage() error {
-	fmt.Fprintln(os.Stderr, "usage: sidecarhandoff <plan|run|inspect|replay|workload> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: sidecarhandoff <plan|run|inspect|replay|migrate|workload> [flags]")
+	fmt.Fprintln(os.Stderr, "  migrate -v1 <v1-events.jsonl> -spec <frozen-spec.json> -dir <new-run-dir>")
 	return nil
 }
 
@@ -157,6 +161,44 @@ func inspectCmd(args []string) error {
 	}
 	fmt.Println(string(b))
 	return nil
+}
+
+func migrateCmd(args []string) error {
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	v1Path := fs.String("v1", "", "v1 event JSONL or JSON array file")
+	eventsPath := fs.String("events", "", "alias for -v1")
+	specPath := fs.String("spec", "", "frozen pod spec JSON")
+	dir := fs.String("dir", "", "output run directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *v1Path == "" {
+		*v1Path = *eventsPath
+	}
+	// Also accept positional arguments: migrate <v1-file> <spec-file> <dir>.
+	pos := fs.Args()
+	if *v1Path == "" && len(pos) >= 1 {
+		*v1Path = pos[0]
+	}
+	if *specPath == "" && len(pos) >= 2 {
+		*specPath = pos[1]
+	}
+	if *dir == "" && len(pos) >= 3 {
+		*dir = pos[2]
+	}
+	if *v1Path == "" || *specPath == "" || *dir == "" {
+		return errors.New("migrate requires -v1/-events, -spec and -dir (or positional <v1> <spec> <dir>)")
+	}
+	run, report, err := records.MigrateFiles(*v1Path, *specPath, *dir)
+	if err != nil {
+		return err
+	}
+	defer run.Close()
+	return writeJSON(struct {
+		Dir       string                   `json:"dir"`
+		Migration *records.MigrationReport `json:"migration"`
+		State     *state.PodState          `json:"state"`
+	}{Dir: *dir, Migration: report, State: run.State})
 }
 
 func workloadCmd(args []string) error {

@@ -1,0 +1,11 @@
+{"seq":1,"time":"2026-01-01T00:00:00Z","action":"created"}
+{"seq":2,"time":"2026-01-01T00:00:01Z","container":"prepare","action":"started","attempt":1,"pid":4101}
+{"seq":3,"time":"2026-01-01T00:00:02Z","container":"prepare","action":"exited","attempt":1,"pid":4101,"exit_code":0}
+{"seq":4,"time":"2026-01-01T00:00:03Z","container":"proxy","action":"started","attempt":1,"pid":4102}
+{"seq":5,"time":"2026-01-01T00:00:05Z","container":"proxy","action":"ready","attempt":1,"pid":4102}
+{"seq":6,"time":"2026-01-01T00:00:06Z","container":"configure","action":"started","attempt":1,"pid":4103}
+{"seq":7,"time":"2026-01-01T00:00:07Z","container":"configure","action":"exited","attempt":1,"pid":4103,"exit_code":0}
+{"seq":8,"time":"2026-01-01T00:00:08Z","container":"app","action":"started","attempt":1,"pid":4104}
+{"seq":9,"time":"2026-01-01T00:00:09Z","container":"app","action":"exited","attempt":1,"pid":4104,"exit_code":0}
+{"seq":10,"time":"2026-01-01T00:00:10Z","container":"logshipper","action":"started","attempt":1,"pid":4105}
+{"seq":11,"time":"2026-01-01T00:00:12Z","container":"logshipper","action":"ready","attempt":1,"pid":4105}
