@@ -66,6 +66,32 @@ func (p ProbePolicy) Normalize() ProbePolicy {
 	return p
 }
 
+// CacheScheme qualifies a preparation from a local cache record. The record
+// must name the current run (pod UID and generation) and be unexpired.
+type CacheScheme struct {
+	Path string `json:"path"`
+}
+
+// Preparation gates a consumer on a preparation step that two alternative
+// schemes can complete: a local cache record or a classic init container.
+// The consumer may start once either scheme holds a valid qualification for
+// the current run; TTL bounds how long an init-granted qualification stays
+// valid (zero means the rest of the run).
+type Preparation struct {
+	Cache *CacheScheme  `json:"cache"`
+	Init  string        `json:"init"`
+	TTL   time.Duration `json:"ttl,omitempty"`
+}
+
+func (p Preparation) Clone() Preparation {
+	o := p
+	if p.Cache != nil {
+		c := *p.Cache
+		o.Cache = &c
+	}
+	return o
+}
+
 type Container struct {
 	Name           string        `json:"name"`
 	Role           Role          `json:"role"`
@@ -77,6 +103,7 @@ type Container struct {
 	ReadinessProbe *ProbePolicy  `json:"readiness_probe,omitempty"`
 	StopSignal     string        `json:"stop_signal,omitempty"`
 	StopWeight     int           `json:"stop_weight,omitempty"`
+	Preparation    *Preparation  `json:"preparation,omitempty"`
 }
 
 func (c Container) Clone() Container {
@@ -93,6 +120,10 @@ func (c Container) Clone() Container {
 		p := *c.ReadinessProbe
 		p.Command = append([]string(nil), p.Command...)
 		o.ReadinessProbe = &p
+	}
+	if c.Preparation != nil {
+		p := c.Preparation.Clone()
+		o.Preparation = &p
 	}
 	return o
 }
@@ -185,6 +216,7 @@ func Validate(s Spec) error {
 	if appCount == 0 {
 		problems = append(problems, "at least one app container is required")
 	}
+	idx := s.Index()
 	for _, c := range s.Containers {
 		deps := map[string]bool{}
 		for _, d := range c.DependsOn {
@@ -198,6 +230,30 @@ func Validate(s Spec) error {
 				problems = append(problems, fmt.Sprintf("container %s repeats dependency %s", c.Name, d))
 			}
 			deps[d] = true
+		}
+		if p := c.Preparation; p != nil {
+			if c.Role == RoleInit {
+				problems = append(problems, "classic init "+c.Name+" cannot declare a preparation")
+			}
+			if p.Cache == nil || strings.TrimSpace(p.Cache.Path) == "" {
+				problems = append(problems, "container "+c.Name+" preparation requires a cache path")
+			}
+			if p.Init == "" {
+				problems = append(problems, "container "+c.Name+" preparation requires an init container")
+			} else {
+				target, ok := idx[p.Init]
+				if !ok {
+					problems = append(problems, fmt.Sprintf("container %s preparation names missing init %s", c.Name, p.Init))
+				} else if target.Role != RoleInit {
+					problems = append(problems, fmt.Sprintf("container %s preparation target %s is not a classic init", c.Name, p.Init))
+				}
+				if deps[p.Init] {
+					problems = append(problems, fmt.Sprintf("container %s both depends on and prepares via %s", c.Name, p.Init))
+				}
+			}
+			if p.TTL < 0 {
+				problems = append(problems, "container "+c.Name+" preparation has negative ttl")
+			}
 		}
 	}
 	if _, err := Waves(s); err != nil {

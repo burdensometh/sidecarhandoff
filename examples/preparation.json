@@ -1,0 +1,23 @@
+{
+  "uid": "demo-pod-preparation",
+  "generation": 1,
+  "name": "preparation-demo",
+  "termination_budget": "2s",
+  "containers": [
+    {
+      "name": "prepare",
+      "role": "init",
+      "command": ["sh", "-c", "echo prepared; exit 0"]
+    },
+    {
+      "name": "app",
+      "role": "app",
+      "command": ["sh", "-c", "echo app-start; sleep 0.1; echo app-done"],
+      "preparation": {
+        "cache": {"path": "var/cache/prepare.json"},
+        "init": "prepare",
+        "ttl": "30s"
+      }
+    }
+  ]
+}

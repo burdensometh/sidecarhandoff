@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 
 	"sidecarhandoff/plan"
@@ -25,6 +26,9 @@ type Coordinator struct {
 	Handles map[string]Process
 	Output  io.Writer
 	Clock   probe.Clock
+	// CacheLoader reads local cache records for preparation gates;
+	// os.ReadFile is used when nil.
+	CacheLoader CacheLoader
 }
 
 func NewCoordinator(run *records.Run, starter Starter, output io.Writer, clock probe.Clock) (*Coordinator, error) {
@@ -49,19 +53,37 @@ func NewCoordinator(run *records.Run, starter Starter, output io.Writer, clock p
 func (c *Coordinator) sync() { c.Run.State = c.Machine.Pod; c.Probes.Machine = c.Machine }
 
 func (c *Coordinator) StartEligible(ctx context.Context) ([]string, error) {
+	started, hopeless, err := c.reconcile(ctx)
+	if len(hopeless) > 0 {
+		if cerr := c.convergeUnqualified(ctx, hopeless); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
+	return started, err
+}
+
+func (c *Coordinator) reconcile(ctx context.Context) ([]string, []GateReport, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	switch c.Machine.Pod.Phase {
+	case state.PodTerminating, state.PodSucceeded, state.PodFailed:
+		// A converged pod stays converged: reopening or late arrivals
+		// must not release anything further.
+		return nil, nil, nil
+	}
 	if c.Machine.Pod.Phase == state.PodPending {
 		if err := c.Machine.Phase(state.PodStarting, ""); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	waves, err := plan.Waves(c.Run.Spec)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	idx := c.Run.Spec.Index()
+	now := c.Clock.Now()
 	var started []string
+	hopeless := map[string]GateReport{}
 	for _, wave := range waves {
 		for _, name := range wave.Containers {
 			cs := c.Machine.Pod.Containers[name]
@@ -69,33 +91,58 @@ func (c *Coordinator) StartEligible(ctx context.Context) ([]string, error) {
 				continue
 			}
 			container := idx[name]
+			if container.Preparation != nil {
+				report := EvaluatePreparation(c.Machine.Pod, container, c.CacheLoader, now)
+				if !report.Open {
+					if report.Hopeless {
+						hopeless[name] = report
+					}
+					continue
+				}
+			}
 			if !c.dependenciesSatisfied(container) {
 				continue
 			}
 			id := state.Identity{PodUID: c.Machine.Pod.UID, PodGeneration: c.Machine.Pod.Generation, Container: name, Attempt: cs.Attempt + 1}
 			proc, err := c.Starter.Start(ctx, id, container, c.Output)
 			if err != nil {
-				return started, fmt.Errorf("start %s: %w", name, err)
+				return started, nil, fmt.Errorf("start %s: %w", name, err)
 			}
 			actual, err := c.Machine.Start(name, proc.PID())
 			if err != nil {
 				_ = proc.Kill()
-				return started, err
+				return started, nil, err
 			}
 			if actual != id {
 				_ = proc.Kill()
-				return started, fmt.Errorf("identity allocation changed for %s", name)
+				return started, nil, fmt.Errorf("identity allocation changed for %s", name)
 			}
 			c.Handles[name] = proc
 			started = append(started, name)
 			c.watch(ctx, proc, container)
 			if container.StartupProbe != nil {
 				if err = c.Probes.Start(ctx, id, "startup", *container.StartupProbe, nil); err != nil {
-					return started, err
+					return started, nil, err
 				}
 			} else if err = c.Machine.Ready(id); err != nil {
-				return started, err
+				return started, nil, err
 			}
+		}
+	}
+	// Consumers that already started keep running while one scheme stays
+	// valid; once both lapse, the pod converges within its budget.
+	for _, name := range c.Machine.Pod.Names() {
+		container := idx[name]
+		if container.Preparation == nil {
+			continue
+		}
+		cs := c.Machine.Pod.Containers[name]
+		if cs.Phase != state.ContainerRunning && cs.Phase != state.ContainerReady {
+			continue
+		}
+		report := EvaluatePreparation(c.Machine.Pod, container, c.CacheLoader, now)
+		if report.Hopeless {
+			hopeless[name] = report
 		}
 	}
 	c.sync()
@@ -103,7 +150,50 @@ func (c *Coordinator) StartEligible(ctx context.Context) ([]string, error) {
 		_ = c.Machine.Phase(state.PodRunning, "")
 		c.sync()
 	}
-	return started, nil
+	return started, sortedReports(hopeless), nil
+}
+
+func sortedReports(m map[string]GateReport) []GateReport {
+	names := make([]string, 0, len(m))
+	for n := range m {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]GateReport, 0, len(m))
+	for _, n := range names {
+		out = append(out, m[n])
+	}
+	return out
+}
+
+// convergeUnqualified fails the pod once every preparation scheme for a
+// consumer is exhausted. The failure lists every scheme's reason, and the
+// pod converges within the existing termination budget.
+func (c *Coordinator) convergeUnqualified(ctx context.Context, reports []GateReport) error {
+	parts := make([]string, 0, len(reports))
+	for _, r := range reports {
+		parts = append(parts, fmt.Sprintf("preparation for %s unqualified: %s", r.Container, strings.Join(r.Reasons(), "; ")))
+	}
+	_, err := c.converge(ctx, "preparation-unqualified", strings.Join(parts, "; "))
+	return err
+}
+
+// PreparationStatus evaluates every declared preparation against current
+// pod state, the local cache, and the coordinator clock.
+func (c *Coordinator) PreparationStatus() []GateReport {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	idx := c.Run.Spec.Index()
+	now := c.Clock.Now()
+	var out []GateReport
+	for _, name := range c.Machine.Pod.Names() {
+		container := idx[name]
+		if container.Preparation == nil {
+			continue
+		}
+		out = append(out, EvaluatePreparation(c.Machine.Pod, container, c.CacheLoader, now))
+	}
+	return out
 }
 
 func (c *Coordinator) dependenciesSatisfied(container plan.Container) bool {
@@ -155,10 +245,12 @@ func (c *Coordinator) watch(ctx context.Context, p Process, spec plan.Container)
 		}
 		delete(c.Handles, spec.Name)
 		c.sync()
-		initDone := spec.Role == plan.RoleInit && receipt.ExitCode == 0
+		initExited := spec.Role == plan.RoleInit
 		appsDone := spec.Role == plan.RoleApp && c.Machine.Pod.AllAppsTerminated()
 		c.mu.Unlock()
-		if initDone {
+		if initExited {
+			// A failed init can exhaust a preparation gate just as a
+			// successful one can open it, so reconcile on any init exit.
 			_, _ = c.StartEligible(ctx)
 		}
 		if appsDone {
@@ -168,12 +260,24 @@ func (c *Coordinator) watch(ctx context.Context, p Process, spec plan.Container)
 }
 
 func (c *Coordinator) Shutdown(ctx context.Context, reason string) ([]terminate.Result, error) {
+	return c.converge(ctx, reason, "")
+}
+
+// converge shuts the pod down against its termination budget. A non-empty
+// failure marks the pod failed with that message; otherwise the pod
+// succeeds unless the shutdown itself errors. The first caller owns the
+// convergence: once the pod is terminating or finished, later calls bow
+// out instead of recomputing (and possibly downgrading) the outcome.
+func (c *Coordinator) converge(ctx context.Context, reason, failure string) ([]terminate.Result, error) {
 	c.mu.Lock()
-	if c.Machine.Pod.Phase != state.PodTerminating {
-		if err := c.Machine.Deadline(c.Clock.Now().Add(c.Run.Spec.TerminationBudget)); err != nil {
-			c.mu.Unlock()
-			return nil, err
-		}
+	switch c.Machine.Pod.Phase {
+	case state.PodTerminating, state.PodSucceeded, state.PodFailed:
+		c.mu.Unlock()
+		return nil, nil
+	}
+	if err := c.Machine.Deadline(c.Clock.Now().Add(c.Run.Spec.TerminationBudget)); err != nil {
+		c.mu.Unlock()
+		return nil, err
 	}
 	p, err := terminate.Build(c.Run.Spec, c.Machine.Pod, c.Clock.Now())
 	if err != nil {
@@ -203,12 +307,19 @@ func (c *Coordinator) Shutdown(ctx context.Context, reason string) ([]terminate.
 		}
 	}
 	phase := state.PodSucceeded
-	failure := ""
+	msg := failure
+	if msg != "" {
+		phase = state.PodFailed
+	}
 	if runErr != nil {
 		phase = state.PodFailed
-		failure = runErr.Error()
+		if msg == "" {
+			msg = runErr.Error()
+		} else {
+			msg = msg + "; " + runErr.Error()
+		}
 	}
-	e, _ := state.NewEvent(c.Clock.Now(), state.EventPodFinished, state.PhasePayload{Phase: phase, Failure: failure})
+	e, _ := state.NewEvent(c.Clock.Now(), state.EventPodFinished, state.PhasePayload{Phase: phase, Failure: msg})
 	if err := c.Machine.Commit(e); err != nil && runErr == nil {
 		runErr = err
 	}

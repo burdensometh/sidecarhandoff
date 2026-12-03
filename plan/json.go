@@ -18,16 +18,27 @@ type specWire struct {
 }
 
 type containerWire struct {
-	Name           string        `json:"name"`
-	Role           Role          `json:"role"`
-	Command        []string      `json:"command"`
-	Env            []string      `json:"env,omitempty"`
-	DependsOn      []string      `json:"depends_on,omitempty"`
-	Restart        RestartPolicy `json:"restart,omitempty"`
-	StartupProbe   *probeWire    `json:"startup_probe,omitempty"`
-	ReadinessProbe *probeWire    `json:"readiness_probe,omitempty"`
-	StopSignal     string        `json:"stop_signal,omitempty"`
-	StopWeight     int           `json:"stop_weight,omitempty"`
+	Name           string           `json:"name"`
+	Role           Role             `json:"role"`
+	Command        []string         `json:"command"`
+	Env            []string         `json:"env,omitempty"`
+	DependsOn      []string         `json:"depends_on,omitempty"`
+	Restart        RestartPolicy    `json:"restart,omitempty"`
+	StartupProbe   *probeWire       `json:"startup_probe,omitempty"`
+	ReadinessProbe *probeWire       `json:"readiness_probe,omitempty"`
+	StopSignal     string           `json:"stop_signal,omitempty"`
+	StopWeight     int              `json:"stop_weight,omitempty"`
+	Preparation    *preparationWire `json:"preparation,omitempty"`
+}
+
+type preparationWire struct {
+	Cache *cacheWire      `json:"cache,omitempty"`
+	Init  string          `json:"init,omitempty"`
+	TTL   json.RawMessage `json:"ttl,omitempty"`
+}
+
+type cacheWire struct {
+	Path string `json:"path"`
 }
 
 type probeWire struct {
@@ -75,6 +86,21 @@ func parseProbe(w *probeWire) (*ProbePolicy, error) {
 	return &p, nil
 }
 
+func parsePreparation(w *preparationWire) (*Preparation, error) {
+	if w == nil {
+		return nil, nil
+	}
+	ttl, err := duration(w.TTL)
+	if err != nil {
+		return nil, err
+	}
+	p := &Preparation{Init: w.Init, TTL: ttl}
+	if w.Cache != nil {
+		p.Cache = &CacheScheme{Path: w.Cache.Path}
+	}
+	return p, nil
+}
+
 func Decode(r io.Reader) (Spec, error) {
 	dec := json.NewDecoder(r)
 	dec.DisallowUnknownFields()
@@ -96,7 +122,11 @@ func Decode(r io.Reader) (Spec, error) {
 		if err != nil {
 			return Spec{}, fmt.Errorf("%s readiness_probe: %w", cw.Name, err)
 		}
-		s.Containers = append(s.Containers, Container{Name: cw.Name, Role: cw.Role, Command: cw.Command, Env: cw.Env, DependsOn: cw.DependsOn, Restart: cw.Restart, StartupProbe: startup, ReadinessProbe: ready, StopSignal: cw.StopSignal, StopWeight: cw.StopWeight})
+		prep, err := parsePreparation(cw.Preparation)
+		if err != nil {
+			return Spec{}, fmt.Errorf("%s preparation: %w", cw.Name, err)
+		}
+		s.Containers = append(s.Containers, Container{Name: cw.Name, Role: cw.Role, Command: cw.Command, Env: cw.Env, DependsOn: cw.DependsOn, Restart: cw.Restart, StartupProbe: startup, ReadinessProbe: ready, StopSignal: cw.StopSignal, StopWeight: cw.StopWeight, Preparation: prep})
 	}
 	if err := Validate(s); err != nil {
 		return Spec{}, err
@@ -131,6 +161,13 @@ func Encode(w io.Writer, s Spec) error {
 			if p != nil {
 				m[key] = map[string]any{"kind": p.Kind, "command": p.Command, "initial_delay": p.InitialDelay.String(), "period": p.Period.String(), "timeout": p.Timeout.String(), "success_threshold": p.SuccessThreshold, "failure_threshold": p.FailureThreshold}
 			}
+		}
+		if c.Preparation != nil {
+			prep := map[string]any{"init": c.Preparation.Init, "ttl": c.Preparation.TTL.String()}
+			if c.Preparation.Cache != nil {
+				prep["cache"] = map[string]any{"path": c.Preparation.Cache.Path}
+			}
+			m["preparation"] = prep
 		}
 		cs = append(cs, m)
 	}

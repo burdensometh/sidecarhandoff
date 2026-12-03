@@ -16,6 +16,7 @@ const (
 	ChangeProbe        ChangeKind = "probe"
 	ChangeRole         ChangeKind = "role"
 	ChangeRestart      ChangeKind = "restart"
+	ChangePreparation  ChangeKind = "preparation"
 )
 
 type Change struct {
@@ -105,6 +106,13 @@ func Diff(oldSpec, newSpec Spec) (Revision, error) {
 					ch.Reason = "restart policy changed"
 				}
 			}
+			if !samePreparation(a.Preparation, b.Preparation) {
+				ch.Kinds = append(ch.Kinds, ChangePreparation)
+				ch.Disruptive = true
+				if ch.Reason == "" {
+					ch.Reason = "preparation gate changed"
+				}
+			}
 		}
 		if len(ch.Kinds) > 0 {
 			r.Changes = append(r.Changes, ch)
@@ -145,6 +153,19 @@ func sameProbe(a, b *ProbePolicy) bool {
 	x := a.Normalize()
 	y := b.Normalize()
 	return x.Kind == y.Kind && sameStrings(x.Command, y.Command) && x.InitialDelay == y.InitialDelay && x.Period == y.Period && x.Timeout == y.Timeout && x.SuccessThreshold == y.SuccessThreshold && x.FailureThreshold == y.FailureThreshold
+}
+
+func samePreparation(a, b *Preparation) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Init != b.Init || a.TTL != b.TTL {
+		return false
+	}
+	if a.Cache == nil || b.Cache == nil {
+		return a.Cache == b.Cache
+	}
+	return a.Cache.Path == b.Cache.Path
 }
 
 func (r Revision) Affects(name string) bool {
