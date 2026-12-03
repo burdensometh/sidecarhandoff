@@ -4,22 +4,27 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"sidecarhandoff/plan"
 )
 
 type EventType string
 
 const (
-	EventPodCreated       EventType = "pod-created"
-	EventPodPhase         EventType = "pod-phase"
-	EventAttemptStarted   EventType = "attempt-started"
-	EventProbeObserved    EventType = "probe-observed"
-	EventContainerReady   EventType = "container-ready"
-	EventStopRequested    EventType = "stop-requested"
-	EventExitObserved     EventType = "exit-observed"
-	EventAttemptLost      EventType = "attempt-lost"
-	EventRestartScheduled EventType = "restart-scheduled"
-	EventDeadlineSet      EventType = "termination-deadline-set"
-	EventPodFinished      EventType = "pod-finished"
+	EventPodCreated         EventType = "pod-created"
+	EventPodPhase           EventType = "pod-phase"
+	EventAttemptStarted     EventType = "attempt-started"
+	EventProbeObserved      EventType = "probe-observed"
+	EventContainerReady     EventType = "container-ready"
+	EventStopRequested      EventType = "stop-requested"
+	EventExitObserved       EventType = "exit-observed"
+	EventAttemptLost        EventType = "attempt-lost"
+	EventRestartScheduled   EventType = "restart-scheduled"
+	EventDeadlineSet        EventType = "termination-deadline-set"
+	EventPodFinished        EventType = "pod-finished"
+	EventMaintenanceBegan   EventType = "maintenance-began"
+	EventMaintenanceEnded   EventType = "maintenance-ended"
+	EventMaintenanceReadmit EventType = "maintenance-readmitted"
 )
 
 type Event struct {
@@ -51,9 +56,10 @@ type StartPayload struct {
 	PID int `json:"pid"`
 }
 type ProbePayload struct {
-	Kind    string `json:"kind"`
-	Success bool   `json:"success"`
-	Message string `json:"message,omitempty"`
+	Kind             string `json:"kind"`
+	Success          bool   `json:"success"`
+	Message          string `json:"message,omitempty"`
+	MaintenanceFence int64  `json:"maintenance_fence,omitempty"`
 }
 type StopPayload struct {
 	Reason string `json:"reason"`
@@ -65,6 +71,9 @@ type RestartPayload struct {
 }
 type DeadlinePayload struct {
 	Deadline time.Time `json:"deadline"`
+}
+type MaintenancePayload struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {
@@ -132,6 +141,9 @@ func Apply(p *PodState, e Event) error {
 		c.StoppedAt = time.Time{}
 		c.LastExit = nil
 		c.Probes = ProbeCounters{}
+		// A fresh attempt is a new process identity: maintenance of the old
+		// attempt cannot carry over, so admission starts open again.
+		c.Maintenance = nil
 	case EventProbeObserved:
 		c, err := container()
 		if err != nil {
@@ -145,6 +157,7 @@ func Apply(p *PodState, e Event) error {
 			return err
 		}
 		c.Probes.LastObservedAt = e.At
+		c.Probes.LastMaintenanceFence = v.MaintenanceFence
 		if v.Kind == "startup" {
 			if v.Success {
 				c.Probes.StartupSuccess++
@@ -251,6 +264,78 @@ func Apply(p *PodState, e Event) error {
 		}
 		p.Phase = v.Phase
 		p.Failure = v.Failure
+	case EventMaintenanceBegan:
+		c, err := container()
+		if err != nil {
+			return err
+		}
+		if err = match(p, c, e.Identity); err != nil {
+			return err
+		}
+		if c.Role != plan.RoleSidecar && c.Role != plan.RoleNativeSidecar {
+			return fmt.Errorf("container %s role %s cannot enter maintenance", c.Name, c.Role)
+		}
+		if c.Phase != ContainerRunning && c.Phase != ContainerReady {
+			return fmt.Errorf("cannot maintain %s in phase %s", c.Name, c.Phase)
+		}
+		v, err := decode[MaintenancePayload](e.Payload)
+		if err != nil {
+			return err
+		}
+		if c.Maintenance != nil && c.Maintenance.Active() {
+			return fmt.Errorf("container %s is already in maintenance", c.Name)
+		}
+		fence := int64(1)
+		if c.Maintenance != nil {
+			fence = c.Maintenance.Fence + 1
+		}
+		c.Maintenance = &Maintenance{StartedAt: e.At, Reason: v.Reason, Fence: fence}
+	case EventMaintenanceEnded:
+		c, err := container()
+		if err != nil {
+			return err
+		}
+		if err = match(p, c, e.Identity); err != nil {
+			return err
+		}
+		if !c.Maintenance.Active() {
+			return fmt.Errorf("container %s has no active maintenance to end", c.Name)
+		}
+		// Admission stays closed: ending maintenance must not revive the
+		// cordon on stale probe evidence. A fresh readmission event is required.
+		c.Maintenance.EndedAt = e.At
+	case EventMaintenanceReadmit:
+		c, err := container()
+		if err != nil {
+			return err
+		}
+		if err = match(p, c, e.Identity); err != nil {
+			return err
+		}
+		m := c.Maintenance
+		if !m.AwaitingReadmission() {
+			return fmt.Errorf("container %s is not awaiting maintenance readmission", c.Name)
+		}
+		// Fence against old verdicts. The authorizing observation must be
+		// strictly newer than the window:
+		//   - an observation during the window carries the window's fence;
+		//   - one before the window predates StartedAt;
+		//   - only a post-window verdict carries no fence and lands at or after
+		//     EndedAt, even under a coarse clock that shares one timestamp.
+		// A container that never ran probes has no stale evidence and is
+		// readmitted directly.
+		if !c.Probes.LastObservedAt.IsZero() {
+			fresh := c.Probes.LastMaintenanceFence == 0 &&
+				!c.Probes.LastObservedAt.Before(m.EndedAt) &&
+				c.Probes.LastObservedAt.After(m.StartedAt)
+			if !fresh {
+				return fmt.Errorf("stale probe evidence cannot readmit %s", c.Name)
+			}
+			if c.Probes.ReadinessSuccess == 0 && c.Probes.StartupSuccess == 0 {
+				return fmt.Errorf("container %s needs a fresh successful probe before readmission", c.Name)
+			}
+		}
+		m.ReadmittedAt = e.At
 	default:
 		return fmt.Errorf("unknown event type %s", e.Type)
 	}
@@ -318,7 +403,15 @@ func (m *Machine) Start(name string, pid int) (Identity, error) {
 	return id, nil
 }
 func (m *Machine) Probe(id Identity, kind string, success bool, message string) error {
-	e, err := NewEvent(m.now(), EventProbeObserved, ProbePayload{Kind: kind, Success: success, Message: message})
+	c, ok := m.Pod.Containers[id.Container]
+	if !ok {
+		return fmt.Errorf("unknown container %s", id.Container)
+	}
+	var fence int64
+	if c.Maintenance != nil && c.Maintenance.Active() {
+		fence = c.Maintenance.Fence
+	}
+	e, err := NewEvent(m.now(), EventProbeObserved, ProbePayload{Kind: kind, Success: success, Message: message, MaintenanceFence: fence})
 	if err != nil {
 		return err
 	}
@@ -361,6 +454,38 @@ func (m *Machine) Phase(p PodPhase, failure string) error {
 	if err != nil {
 		return err
 	}
+	return m.Commit(e)
+}
+
+// BeginMaintenance cordons a running sidecar against new consumers without
+// touching its process, phase, or already-served consumers.
+func (m *Machine) BeginMaintenance(id Identity, reason string) error {
+	e, err := NewEvent(m.now(), EventMaintenanceBegan, MaintenancePayload{Reason: reason})
+	if err != nil {
+		return err
+	}
+	e.Identity = &id
+	return m.Commit(e)
+}
+
+// EndMaintenance lifts the active cordon period; admission remains closed until
+// Readmit records a fresh verdict.
+func (m *Machine) EndMaintenance(id Identity) error {
+	e, err := NewEvent(m.now(), EventMaintenanceEnded, nil)
+	if err != nil {
+		return err
+	}
+	e.Identity = &id
+	return m.Commit(e)
+}
+
+// Readmit restores admission for a sidecar whose maintenance has ended.
+func (m *Machine) Readmit(id Identity) error {
+	e, err := NewEvent(m.now(), EventMaintenanceReadmit, nil)
+	if err != nil {
+		return err
+	}
+	e.Identity = &id
 	return m.Commit(e)
 }
 func (m *Machine) now() time.Time {

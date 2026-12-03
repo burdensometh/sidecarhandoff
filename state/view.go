@@ -8,13 +8,14 @@ import (
 )
 
 type ContainerView struct {
-	Name     string         `json:"name"`
-	Role     plan.Role      `json:"role"`
-	Identity *Identity      `json:"identity,omitempty"`
-	Phase    ContainerPhase `json:"phase"`
-	Ready    bool           `json:"ready"`
-	ExitCode *int           `json:"exit_code,omitempty"`
-	Age      time.Duration  `json:"age"`
+	Name        string         `json:"name"`
+	Role        plan.Role      `json:"role"`
+	Identity    *Identity      `json:"identity,omitempty"`
+	Phase       ContainerPhase `json:"phase"`
+	Ready       bool           `json:"ready"`
+	Maintenance *Maintenance   `json:"maintenance,omitempty"`
+	ExitCode    *int           `json:"exit_code,omitempty"`
+	Age         time.Duration  `json:"age"`
 }
 type PodView struct {
 	UID        string              `json:"uid"`
@@ -42,7 +43,7 @@ func View(spec plan.Spec, pod *PodState, now time.Time) (PodView, error) {
 	names := pod.Names()
 	for _, name := range names {
 		c := pod.Containers[name]
-		cv := ContainerView{Name: name, Role: c.Role, Phase: c.Phase, Ready: c.Phase == ContainerReady}
+		cv := ContainerView{Name: name, Role: c.Role, Phase: c.Phase, Ready: c.Phase == ContainerReady, Maintenance: c.Maintenance}
 		if c.Attempt > 0 {
 			id := c.Identity(pod)
 			cv.Identity = &id
@@ -66,6 +67,10 @@ func View(spec plan.Spec, pod *PodState, now time.Time) (PodView, error) {
 					blocked = append(blocked, dep)
 				}
 			} else if d.Phase != ContainerReady {
+				blocked = append(blocked, dep)
+			} else if !d.AdmissionOpen() {
+				// The provider stays ready and keeps serving its current
+				// consumers, but maintenance denies admission to new ones.
 				blocked = append(blocked, dep)
 			}
 		}
@@ -106,6 +111,12 @@ func CheckInvariants(spec plan.Spec, p *PodState) []InvariantIssue {
 		}
 		if c.LastExit != nil && c.LastExit.Identity.Attempt != c.Attempt {
 			out = append(out, InvariantIssue{Container: name, Code: "foreign-exit", Detail: c.LastExit.Identity.String()})
+		}
+		if c.Maintenance != nil && c.Role != plan.RoleSidecar && c.Role != plan.RoleNativeSidecar {
+			out = append(out, InvariantIssue{Container: name, Code: "maintenance-role", Detail: string(c.Role)})
+		}
+		if c.Maintenance != nil && !c.AdmissionOpen() && c.Phase != ContainerRunning && c.Phase != ContainerReady && c.Phase != ContainerStopping && c.Phase != ContainerTerminated && c.Phase != ContainerLost && c.Phase != ContainerWaiting {
+			out = append(out, InvariantIssue{Container: name, Code: "maintenance-phase", Detail: string(c.Phase)})
 		}
 	}
 	for name := range idx {

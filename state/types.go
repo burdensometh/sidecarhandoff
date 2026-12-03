@@ -53,6 +53,11 @@ type ProbeCounters struct {
 	ReadinessSuccess int       `json:"readiness_success"`
 	ReadinessFailure int       `json:"readiness_failure"`
 	LastObservedAt   time.Time `json:"last_observed_at,omitempty"`
+	// LastMaintenanceFence is the fence of the maintenance window active when
+	// the latest observation was made, or zero outside maintenance. It lets the
+	// state machine distinguish a fresh post-maintenance verdict from one made
+	// during the window even when both share a timestamp.
+	LastMaintenanceFence int64 `json:"last_maintenance_fence,omitempty"`
 }
 
 type ExitReceipt struct {
@@ -63,19 +68,49 @@ type ExitReceipt struct {
 	Expected   bool      `json:"expected"`
 }
 
+// Maintenance records a temporary admission cordon for a still-running sidecar.
+// The process keeps serving consumers that started before maintenance; only new
+// consumers are gated until a fresh probe readmits the attempt. Fence increments
+// on every maintenance cycle so stale verdicts from an earlier cycle can never
+// restore admission.
+type Maintenance struct {
+	StartedAt    time.Time `json:"started_at"`
+	EndedAt      time.Time `json:"end_at,omitempty"`
+	ReadmittedAt time.Time `json:"readmitted_at,omitempty"`
+	Reason       string    `json:"reason,omitempty"`
+	Fence        int64     `json:"fence"`
+}
+
+// Active reports whether maintenance is currently in force (admission cordoned).
+func (m *Maintenance) Active() bool { return m != nil && m.EndedAt.IsZero() }
+
+// AwaitingReadmission reports whether maintenance ended but a fresh verdict has
+// not yet restored admission.
+func (m *Maintenance) AwaitingReadmission() bool {
+	return m != nil && !m.EndedAt.IsZero() && m.ReadmittedAt.IsZero()
+}
+
 type ContainerState struct {
-	Name       string         `json:"name"`
-	Role       plan.Role      `json:"role"`
-	Phase      ContainerPhase `json:"phase"`
-	Attempt    int64          `json:"attempt"`
-	PID        int            `json:"pid,omitempty"`
-	StartedAt  time.Time      `json:"started_at,omitempty"`
-	ReadyAt    time.Time      `json:"ready_at,omitempty"`
-	StoppedAt  time.Time      `json:"stopped_at,omitempty"`
-	Probes     ProbeCounters  `json:"probes"`
-	LastExit   *ExitReceipt   `json:"last_exit,omitempty"`
-	RestartDue time.Time      `json:"restart_due,omitempty"`
-	StopReason string         `json:"stop_reason,omitempty"`
+	Name        string         `json:"name"`
+	Role        plan.Role      `json:"role"`
+	Phase       ContainerPhase `json:"phase"`
+	Attempt     int64          `json:"attempt"`
+	PID         int            `json:"pid,omitempty"`
+	StartedAt   time.Time      `json:"started_at,omitempty"`
+	ReadyAt     time.Time      `json:"ready_at,omitempty"`
+	StoppedAt   time.Time      `json:"stopped_at,omitempty"`
+	Probes      ProbeCounters  `json:"probes"`
+	LastExit    *ExitReceipt   `json:"last_exit,omitempty"`
+	RestartDue  time.Time      `json:"restart_due,omitempty"`
+	StopReason  string         `json:"stop_reason,omitempty"`
+	Maintenance *Maintenance   `json:"maintenance,omitempty"`
+}
+
+// AdmissionOpen reports whether newly started dependants may use this container.
+// It closes when maintenance begins and reopens only after readmission; the
+// running phase is deliberately irrelevant so existing consumers keep being served.
+func (c ContainerState) AdmissionOpen() bool {
+	return c.Maintenance == nil || !c.Maintenance.ReadmittedAt.IsZero()
 }
 
 func (c ContainerState) Identity(p *PodState) Identity {
@@ -122,6 +157,10 @@ func (p *PodState) Clone() *PodState {
 		if v.LastExit != nil {
 			e := *v.LastExit
 			c.LastExit = &e
+		}
+		if v.Maintenance != nil {
+			m := *v.Maintenance
+			c.Maintenance = &m
 		}
 		o.Containers[k] = &c
 	}
@@ -189,6 +228,29 @@ func (p *PodState) Validate() error {
 		}
 		if c.Phase == ContainerTerminated && c.PID != 0 {
 			return fmt.Errorf("terminated container %s retains pid", name)
+		}
+		if c.Maintenance != nil {
+			if c.Role != plan.RoleSidecar && c.Role != plan.RoleNativeSidecar {
+				return fmt.Errorf("container %s cannot carry maintenance for role %s", name, c.Role)
+			}
+			m := c.Maintenance
+			if m.Fence < 1 {
+				return fmt.Errorf("container %s has maintenance without fence", name)
+			}
+			if m.StartedAt.IsZero() {
+				return fmt.Errorf("container %s has maintenance without start time", name)
+			}
+			if !m.EndedAt.IsZero() && m.EndedAt.Before(m.StartedAt) {
+				return fmt.Errorf("container %s maintenance ended before it began", name)
+			}
+			if !m.ReadmittedAt.IsZero() {
+				if m.EndedAt.IsZero() {
+					return fmt.Errorf("container %s readmitted while maintenance active", name)
+				}
+				if m.ReadmittedAt.Before(m.EndedAt) {
+					return fmt.Errorf("container %s readmitted before maintenance ended", name)
+				}
+			}
 		}
 	}
 	return nil

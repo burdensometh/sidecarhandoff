@@ -13,11 +13,31 @@ import (
 type Controller struct {
 	Scheduler Scheduler
 	Machine   *state.Machine
+	// WithMachine, if set, serializes every machine access made by a probe
+	// goroutine with the owner's other commits (for example the coordinator's
+	// mutex). Without it the machine is touched directly.
+	WithMachine func(func(*state.Machine))
+	// OnReadmit, if set, is invoked after a fresh probe verdict restores the
+	// admission of a sidecar whose maintenance has ended. It must not block:
+	// implementations typically schedule a StartEligible sweep asynchronously.
+	OnReadmit func(identity state.Identity)
 	mu        sync.Mutex
 	active    map[string]context.CancelFunc
 }
 
 func (c *Controller) key(id state.Identity, kind string) string { return id.String() + "/" + kind }
+
+// withMachine runs fn against the live machine, serialized through WithMachine
+// when the owner supplies one, so probe goroutines never commit concurrently
+// with coordinator-owned events.
+func (c *Controller) withMachine(fn func(*state.Machine) error) error {
+	if c.WithMachine != nil {
+		var err error
+		c.WithMachine(func(m *state.Machine) { err = fn(m) })
+		return err
+	}
+	return fn(c.Machine)
+}
 
 func (c *Controller) Start(ctx context.Context, id state.Identity, kind string, policy plan.ProbePolicy, onVerdict func(Verdict)) error {
 	if c.Machine == nil || c.Machine.Pod == nil {
@@ -53,22 +73,46 @@ func (c *Controller) Start(ctx context.Context, id state.Identity, kind string, 
 			if err != nil {
 				return
 			}
-			c.mu.Lock()
-			m := c.Machine
-			cur, curErr := m.Pod.CurrentIdentity(id.Container)
-			if curErr != nil || cur != id {
-				c.mu.Unlock()
+			stale := false
+			verdict := Verdict{}
+			readmitted := false
+			err = c.withMachine(func(m *state.Machine) error {
+				cur, curErr := m.Pod.CurrentIdentity(id.Container)
+				if curErr != nil || cur != id {
+					stale = true
+					return nil
+				}
+				container := m.Pod.Containers[id.Container]
+				verdict = Evaluate(container, p, kind, obs.Success)
+				if perr := m.Probe(id, kind, obs.Success, obs.Message); perr != nil {
+					return perr
+				}
+				if verdict.Ready {
+					if perr := m.Ready(id); perr != nil {
+						return perr
+					}
+				}
+				// A fresh successful verdict after the maintenance window closed
+				// is the only evidence allowed to reopen admission. The state
+				// machine fences verdicts observed before the window ended.
+				if obs.Success && verdict.Ready {
+					if mt := m.Pod.Containers[id.Container].Maintenance; mt != nil && mt.AwaitingReadmission() {
+						if rerr := m.Readmit(id); rerr == nil {
+							readmitted = true
+						}
+					}
+				}
+				return nil
+			})
+			cb := c.OnReadmit
+			if stale {
 				return
 			}
-			container := m.Pod.Containers[id.Container]
-			verdict := Evaluate(container, p, kind, obs.Success)
-			err = m.Probe(id, kind, obs.Success, obs.Message)
-			if err == nil && verdict.Ready {
-				err = m.Ready(id)
-			}
-			c.mu.Unlock()
 			if err != nil {
 				return
+			}
+			if readmitted && cb != nil {
+				cb(id)
 			}
 			if onVerdict != nil {
 				onVerdict(verdict)
@@ -102,6 +146,14 @@ func (c *Controller) StopAll() {
 	c.active = map[string]context.CancelFunc{}
 }
 func (c *Controller) Active() int { c.mu.Lock(); defer c.mu.Unlock(); return len(c.active) }
+
+// IsActive reports whether a probe of the given kind is scheduled for the identity.
+func (c *Controller) IsActive(id state.Identity, kind string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.active[c.key(id, kind)]
+	return ok
+}
 
 type ScriptedRunner struct {
 	mu       sync.Mutex

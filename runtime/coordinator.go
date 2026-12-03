@@ -43,7 +43,27 @@ func NewCoordinator(run *records.Run, starter Starter, output io.Writer, clock p
 	m := &state.Machine{Pod: run.State, Sink: run.Ledger.Append, Now: clock.Now}
 	c := &Coordinator{Run: run, Machine: m, Starter: starter, Handles: map[string]Process{}, Output: output, Clock: clock}
 	c.Probes = &probe.Controller{Scheduler: probe.Scheduler{Clock: clock}, Machine: m}
+	// Probe goroutines commit through the same mutex as coordinator methods,
+	// so ledger sequences can never interleave and state reads stay safe.
+	c.Probes.WithMachine = func(fn func(*state.Machine)) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		fn(c.Machine)
+	}
+	// Readmission arrives from a probe goroutine without the coordinator lock;
+	// sweep for newly eligible consumers (StartEligible takes the lock itself).
+	c.Probes.OnReadmit = func(state.Identity) {
+		_, _ = c.StartEligible(context.Background())
+	}
 	return c, nil
+}
+
+// UnderLock runs fn while holding the coordinator mutex, giving tests and
+// callers a race-free view of mutable pod state.
+func (c *Coordinator) UnderLock(fn func(*state.PodState)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fn(c.Machine.Pod)
 }
 
 func (c *Coordinator) sync() { c.Run.State = c.Machine.Pod; c.Probes.Machine = c.Machine }
@@ -117,6 +137,10 @@ func (c *Coordinator) dependenciesSatisfied(container plan.Container) bool {
 				return false
 			}
 		} else if d.Phase != state.ContainerReady {
+			return false
+		} else if !d.AdmissionOpen() {
+			// Maintenance keeps the provider ready for its current consumers
+			// but denies this newly starting dependant until readmission.
 			return false
 		}
 	}
@@ -250,4 +274,76 @@ func (c *Coordinator) ActiveNames() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// BeginMaintenance temporarily revokes a running sidecar's eligibility for
+// newly started dependants. The process keeps running and serving consumers that
+// started before maintenance; no stop signal is sent.
+func (c *Coordinator) BeginMaintenance(name, reason string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cs, ok := c.Machine.Pod.Containers[name]
+	if !ok {
+		return fmt.Errorf("unknown container %s", name)
+	}
+	if cs.Role != plan.RoleSidecar && cs.Role != plan.RoleNativeSidecar {
+		return fmt.Errorf("container %s role %s cannot enter maintenance", name, cs.Role)
+	}
+	if cs.Attempt == 0 {
+		return fmt.Errorf("container %s has no running attempt", name)
+	}
+	if cs.Maintenance != nil && cs.Maintenance.Active() {
+		return fmt.Errorf("container %s is already in maintenance", name)
+	}
+	id := cs.Identity(c.Machine.Pod)
+	if err := c.Machine.BeginMaintenance(id, reason); err != nil {
+		return err
+	}
+	c.sync()
+	return nil
+}
+
+// EndMaintenance closes the maintenance window. Admission is not restored yet:
+// a fresh probe verdict (or immediate readmission for a probe-less sidecar)
+// must reopen it, so verdicts observed during or before maintenance cannot
+// restore eligibility early.
+func (c *Coordinator) EndMaintenance(ctx context.Context, name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cs, ok := c.Machine.Pod.Containers[name]
+	if !ok {
+		return fmt.Errorf("unknown container %s", name)
+	}
+	if cs.Maintenance == nil || !cs.Maintenance.Active() {
+		return fmt.Errorf("container %s has no active maintenance", name)
+	}
+	id := cs.Identity(c.Machine.Pod)
+	if err := c.Machine.EndMaintenance(id); err != nil {
+		return err
+	}
+	c.sync()
+	container := c.Run.Spec.Index()[name]
+	// Require a fresh verdict after the window closed. Probes configured with
+	// readiness semantics keep running; otherwise a startup probe re-verifies.
+	switch {
+	case container.ReadinessProbe != nil:
+		if !c.Probes.IsActive(id, "readiness") {
+			if err := c.Probes.Start(ctx, id, "readiness", *container.ReadinessProbe, nil); err != nil {
+				return err
+			}
+		}
+	case container.StartupProbe != nil:
+		if !c.Probes.IsActive(id, "startup") {
+			if err := c.Probes.Start(ctx, id, "startup", *container.StartupProbe, nil); err != nil {
+				return err
+			}
+		}
+	default:
+		// No probe policy means no stale verdict can exist; reopen directly.
+		if err := c.Machine.Readmit(id); err != nil {
+			return err
+		}
+		c.sync()
+	}
+	return nil
 }
