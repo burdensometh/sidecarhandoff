@@ -25,6 +25,16 @@ type Coordinator struct {
 	Handles map[string]Process
 	Output  io.Writer
 	Clock   probe.Clock
+
+	// Shutdown is single-flight per coordinator: the app-exit watcher and an
+	// external signal may both request termination, but only one plan and one
+	// deadline write ever happen and callers share the outcome. A reopened
+	// run builds a fresh Coordinator and therefore resumes against the
+	// persisted absolute deadline.
+	shutdownOnce    sync.Once
+	shutdownDone    chan struct{}
+	shutdownResults []terminate.Result
+	shutdownErr     error
 }
 
 func NewCoordinator(run *records.Run, starter Starter, output io.Writer, clock probe.Clock) (*Coordinator, error) {
@@ -148,7 +158,17 @@ func (c *Coordinator) watch(ctx context.Context, p Process, spec plan.Container)
 			c.mu.Unlock()
 			return
 		}
-		receipt.Expected = c.Machine.Pod.Containers[spec.Name].Phase == state.ContainerStopping
+		cs := c.Machine.Pod.Containers[spec.Name]
+		// The shutdown runner may already have recorded this exact receipt
+		// (the process handle fans it out to both consumers). Never append a
+		// duplicate exit event for the same attempt.
+		if cs.Phase == state.ContainerTerminated && cs.LastExit != nil && cs.LastExit.Identity == receipt.Identity {
+			delete(c.Handles, spec.Name)
+			c.sync()
+			c.mu.Unlock()
+			return
+		}
+		receipt.Expected = cs.Phase == state.ContainerStopping
 		if err = c.Machine.Exit(receipt); err != nil {
 			c.mu.Unlock()
 			return
@@ -167,9 +187,48 @@ func (c *Coordinator) watch(ctx context.Context, p Process, spec plan.Container)
 	}()
 }
 
+// Shutdown runs the ordered termination once for this coordinator. Concurrent
+// callers (the all-apps-exited watcher and an external cancellation) receive
+// the same result; the persisted deadline is never rewritten.
 func (c *Coordinator) Shutdown(ctx context.Context, reason string) ([]terminate.Result, error) {
+	c.shutdownOnce.Do(func() {
+		c.shutdownDone = make(chan struct{})
+		c.shutdownResults, c.shutdownErr = c.runShutdown(ctx, reason)
+		close(c.shutdownDone)
+	})
+	<-c.shutdownDone
+	return c.shutdownResults, c.shutdownErr
+}
+
+// Resume continues a reopened run. When the pod already entered termination
+// (the immutable deadline event was replayed), it resumes shutdown against
+// the persisted absolute deadline and therefore only spends the remaining
+// budget. Otherwise it recovers lost handles and continues starting
+// eligible containers.
+func (c *Coordinator) Resume(ctx context.Context, reason string) ([]terminate.Result, error) {
 	c.mu.Lock()
+	terminating := c.Machine.Pod.Phase == state.PodTerminating || !c.Machine.Pod.TerminationDeadline.IsZero()
+	c.mu.Unlock()
+	if terminating {
+		return c.Shutdown(ctx, reason)
+	}
+	if _, err := c.Recover(ctx); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func (c *Coordinator) runShutdown(ctx context.Context, reason string) ([]terminate.Result, error) {
+	c.mu.Lock()
+	if c.Machine.Pod.Phase == state.PodSucceeded || c.Machine.Pod.Phase == state.PodFailed {
+		// Already finalized by an earlier shutdown (or a reopened completed
+		// run): nothing to signal and no new terminal event.
+		c.mu.Unlock()
+		return nil, nil
+	}
 	if c.Machine.Pod.Phase != state.PodTerminating {
+		// First write of the single absolute deadline. The state machine makes
+		// the deadline immutable; replay on reopen restores it.
 		if err := c.Machine.Deadline(c.Clock.Now().Add(c.Run.Spec.TerminationBudget)); err != nil {
 			c.mu.Unlock()
 			return nil, err
@@ -181,11 +240,21 @@ func (c *Coordinator) Shutdown(ctx context.Context, reason string) ([]terminate.
 		return nil, err
 	}
 	handles := make(map[string]terminate.Handle, len(c.Handles))
-	index := c.Run.Spec.Index()
 	for n, h := range c.Handles {
 		handles[n] = h
-		if id, er := c.Machine.Pod.CurrentIdentity(n); er == nil {
-			_ = c.Machine.Stop(id, reason, index[n].StopSignal)
+	}
+	// Record the stop requests in the exact wave order the runner will use,
+	// with the effective signal (per-container stop_signal or TERM). Writing
+	// these before any signal preserves the state-machine invariant that
+	// stop-requested precedes exit-observed for each attempt and gives the
+	// ledger a deterministic handoff order.
+	for _, wave := range p.Waves() {
+		for _, s := range wave {
+			id, er := c.Machine.Pod.CurrentIdentity(s.Container)
+			if er != nil || id != s.Identity {
+				continue
+			}
+			_ = c.Machine.Stop(id, reason, s.Signal)
 		}
 	}
 	c.sync()
@@ -195,7 +264,7 @@ func (c *Coordinator) Shutdown(ctx context.Context, reason string) ([]terminate.
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, result := range results {
-		if result.Error == "" {
+		if result.Error == "" && result.Receipt.Identity.Valid() {
 			current, e := c.Machine.Pod.CurrentIdentity(result.Container)
 			if e == nil && current == result.Receipt.Identity && c.Machine.Pod.Containers[result.Container].Phase != state.ContainerTerminated {
 				_ = c.Machine.Exit(result.Receipt)
@@ -218,6 +287,17 @@ func (c *Coordinator) Shutdown(ctx context.Context, reason string) ([]terminate.
 }
 
 func (c *Coordinator) Recover(ctx context.Context) ([]string, error) {
+	c.mu.Lock()
+	terminating := c.Machine.Pod.Phase == state.PodTerminating || !c.Machine.Pod.TerminationDeadline.IsZero()
+	c.mu.Unlock()
+	if terminating {
+		// The run was reopened mid-termination: the absolute deadline was
+		// already written and replayed. Resume the ordered shutdown against
+		// that deadline instead of marking containers lost and restarting
+		// them (which would hand the pod a fresh lifecycle).
+		_, err := c.Shutdown(ctx, "reopen-recover")
+		return nil, err
+	}
 	c.mu.Lock()
 	for _, cs := range c.Machine.Pod.Containers {
 		if (cs.Phase == state.ContainerRunning || cs.Phase == state.ContainerReady || cs.Phase == state.ContainerStopping) && cs.PID != 0 {

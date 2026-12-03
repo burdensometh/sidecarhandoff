@@ -59,7 +59,7 @@ func (s OSStarter) Start(ctx context.Context, id state.Identity, c plan.Containe
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	p := &OSProcess{id: id, cmd: cmd, done: make(chan state.ExitReceipt, 1), now: s.Now}
+	p := &OSProcess{id: id, cmd: cmd, hub: newReceiptHub(), now: s.Now}
 	if p.now == nil {
 		p.now = func() time.Time { return time.Now().UTC() }
 	}
@@ -79,12 +79,56 @@ func copyLines(w io.Writer, name, stream string, r io.Reader) {
 	}
 }
 
+// receiptHub fans the single observed exit receipt out to every subscriber.
+// The coordinator's process watcher and the terminate runner both consume
+// Done(); a plain one-shot channel would let one consumer steal the receipt
+// and leave the other with a zero value from a closed channel.
+type receiptHub struct {
+	mu      sync.Mutex
+	have    bool
+	receipt state.ExitReceipt
+	subs    []chan state.ExitReceipt
+}
+
+func newReceiptHub() *receiptHub { return &receiptHub{} }
+
+func (h *receiptHub) subscribe() <-chan state.ExitReceipt {
+	ch := make(chan state.ExitReceipt, 1)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.have {
+		ch <- h.receipt
+		close(ch)
+	} else {
+		h.subs = append(h.subs, ch)
+	}
+	return ch
+}
+
+func (h *receiptHub) publish(r state.ExitReceipt) {
+	h.mu.Lock()
+	if h.have {
+		h.mu.Unlock()
+		return
+	}
+	h.have = true
+	h.receipt = r
+	subs := h.subs
+	h.subs = nil
+	h.mu.Unlock()
+	for _, ch := range subs {
+		// Every subscriber channel is buffered with capacity one, so the
+		// send never blocks even if the consumer has not scheduled yet.
+		ch <- r
+		close(ch)
+	}
+}
+
 type OSProcess struct {
-	id   state.Identity
-	cmd  *exec.Cmd
-	done chan state.ExitReceipt
-	once sync.Once
-	now  func() time.Time
+	id  state.Identity
+	cmd *exec.Cmd
+	hub *receiptHub
+	now func() time.Time
 }
 
 func (p *OSProcess) Identity() state.Identity { return p.id }
@@ -94,7 +138,7 @@ func (p *OSProcess) PID() int {
 	}
 	return p.cmd.Process.Pid
 }
-func (p *OSProcess) Done() <-chan state.ExitReceipt { return p.done }
+func (p *OSProcess) Done() <-chan state.ExitReceipt { return p.hub.subscribe() }
 func (p *OSProcess) Signal(name string) error {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return errors.New("process unavailable")
@@ -127,7 +171,7 @@ func (p *OSProcess) wait() {
 		}
 	}
 	receipt := state.ExitReceipt{Identity: p.id, ExitCode: code, Signal: signal, ObservedAt: p.now()}
-	p.once.Do(func() { p.done <- receipt; close(p.done) })
+	p.hub.publish(receipt)
 }
 
 func parseSignal(name string) (os.Signal, error) {
@@ -166,7 +210,7 @@ func (s *SimStarter) Start(ctx context.Context, id state.Identity, c plan.Contai
 		s.NextPID = 1000
 	}
 	s.NextPID++
-	p := &SimProcess{id: id, pid: s.NextPID, done: make(chan state.ExitReceipt, 1), now: s.Now}
+	p := &SimProcess{id: id, pid: s.NextPID, hub: newReceiptHub(), now: s.Now}
 	if p.now == nil {
 		p.now = func() time.Time { return time.Now().UTC() }
 	}
@@ -180,7 +224,7 @@ func (s *SimStarter) Start(ctx context.Context, id state.Identity, c plan.Contai
 type SimProcess struct {
 	id      state.Identity
 	pid     int
-	done    chan state.ExitReceipt
+	hub     *receiptHub
 	mu      sync.Mutex
 	closed  bool
 	Signals []string
@@ -189,7 +233,7 @@ type SimProcess struct {
 
 func (p *SimProcess) Identity() state.Identity       { return p.id }
 func (p *SimProcess) PID() int                       { return p.pid }
-func (p *SimProcess) Done() <-chan state.ExitReceipt { return p.done }
+func (p *SimProcess) Done() <-chan state.ExitReceipt { return p.hub.subscribe() }
 func (p *SimProcess) Signal(s string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -215,6 +259,5 @@ func (p *SimProcess) finishLocked(code int, signal string) {
 		return
 	}
 	p.closed = true
-	p.done <- state.ExitReceipt{Identity: p.id, ExitCode: code, Signal: signal, ObservedAt: p.now()}
-	close(p.done)
+	p.hub.publish(state.ExitReceipt{Identity: p.id, ExitCode: code, Signal: signal, ObservedAt: p.now()})
 }

@@ -17,6 +17,7 @@ type Run struct {
 	Spec         plan.Spec
 	State        *state.PodState
 	Ledger       *Ledger
+	Events       []state.Event
 	RepairedTail bool
 	Discarded    int64
 }
@@ -105,7 +106,7 @@ func OpenRun(dir string) (*Run, error) {
 		opened.Ledger.Close()
 		return nil, fmt.Errorf("spec digest changed: state %s current %s", p.SpecDigest, digest)
 	}
-	return &Run{Dir: dir, Spec: spec, State: p, Ledger: opened.Ledger, RepairedTail: opened.RepairedTail, Discarded: opened.BytesDiscarded}, nil
+	return &Run{Dir: dir, Spec: spec, State: p, Ledger: opened.Ledger, Events: opened.Events, RepairedTail: opened.RepairedTail, Discarded: opened.BytesDiscarded}, nil
 }
 
 func (r *Run) SaveSnapshot() error {

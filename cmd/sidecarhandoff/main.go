@@ -16,6 +16,8 @@ import (
 	"sidecarhandoff/plan"
 	"sidecarhandoff/records"
 	shr "sidecarhandoff/runtime"
+	"sidecarhandoff/state"
+	"sidecarhandoff/terminate"
 )
 
 func main() {
@@ -34,6 +36,8 @@ func run(args []string) error {
 		return planCmd(args[1:])
 	case "run":
 		return runCmd(args[1:])
+	case "resume":
+		return resumeCmd(args[1:])
 	case "inspect", "replay":
 		return inspectCmd(args[1:])
 	case "workload":
@@ -45,7 +49,7 @@ func run(args []string) error {
 	}
 }
 func usage() error {
-	fmt.Fprintln(os.Stderr, "usage: sidecarhandoff <plan|run|inspect|replay|workload> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: sidecarhandoff <plan|run|resume|inspect|replay|workload> [flags]")
 	return nil
 }
 
@@ -135,6 +139,43 @@ func runCmd(args []string) error {
 			}
 		}
 	}
+}
+
+func resumeCmd(args []string) error {
+	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
+	dir := fs.String("dir", "", "run directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *dir == "" {
+		return errors.New("-dir is required")
+	}
+	r, err := records.OpenRun(*dir)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	log, err := os.OpenFile(filepath.Join(*dir, "process.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	c, err := shr.NewCoordinator(r, shr.OSStarter{}, log, nil)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	results, resumeErr := c.Resume(ctx, "reopen-resume")
+	out := struct {
+		Results []terminate.Result `json:"results,omitempty"`
+		State   *state.PodState    `json:"state"`
+		Error   string             `json:"error,omitempty"`
+	}{Results: results, State: r.State}
+	if resumeErr != nil {
+		out.Error = resumeErr.Error()
+	}
+	return writeJSON(out)
 }
 
 func inspectCmd(args []string) error {
