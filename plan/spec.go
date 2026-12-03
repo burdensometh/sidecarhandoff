@@ -215,6 +215,9 @@ type Wave struct {
 	Containers []string `json:"containers"`
 }
 
+// Waves plans dependency waves with a level-by-level topological sort.
+// It is a stateless O(V+E) reference implementation: callers that tune one
+// spec repeatedly should keep a Planner instead of rescanning every edge.
 func Waves(s Spec) ([]Wave, error) {
 	idx := s.Index()
 	indegree := make(map[string]int, len(idx))
@@ -225,6 +228,14 @@ func Waves(s Spec) ([]Wave, error) {
 			followers[d] = append(followers[d], c.Name)
 		}
 	}
+	return kahnTopo(indegree, followers)
+}
+
+// kahnTopo is the single shared topological-sort core used by both the
+// stateless Waves function and every Planner (re)build. Keeping one core
+// guarantees identical wave numbers, identical in-wave name order and an
+// identical cycle error message on every code path.
+func kahnTopo(indegree map[string]int, followers map[string][]string) ([]Wave, error) {
 	var ready []string
 	for name, n := range indegree {
 		if n == 0 {
@@ -248,17 +259,23 @@ func Waves(s Spec) ([]Wave, error) {
 			}
 		}
 	}
-	if visited != len(idx) {
-		var cycle []string
-		for name, n := range indegree {
-			if n > 0 {
-				cycle = append(cycle, name)
-			}
-		}
-		sort.Strings(cycle)
-		return nil, fmt.Errorf("dependency cycle involves %s", strings.Join(cycle, ","))
+	if visited != len(indegree) {
+		return nil, cycleError(indegree)
 	}
 	return out, nil
+}
+
+// cycleError lists every node still carrying an unsatisfied dependency,
+// sorted by name, so cycle reports are independent of map iteration order.
+func cycleError(indegree map[string]int) error {
+	var cycle []string
+	for name, n := range indegree {
+		if n > 0 {
+			cycle = append(cycle, name)
+		}
+	}
+	sort.Strings(cycle)
+	return fmt.Errorf("dependency cycle involves %s", strings.Join(cycle, ","))
 }
 
 func ReverseWaves(s Spec) ([]Wave, error) {
@@ -276,25 +293,29 @@ func ReverseWaves(s Spec) ([]Wave, error) {
 }
 
 func Dependants(s Spec, name string) ([]string, error) {
-	if _, ok := s.Index()[name]; !ok {
+	idx := s.Index()
+	if _, ok := idx[name]; !ok {
 		return nil, errors.New("unknown container: " + name)
 	}
-	seen := map[string]bool{}
-	changed := true
-	for changed {
-		changed = false
-		for _, c := range s.Containers {
-			for _, d := range c.DependsOn {
-				if d == name || seen[d] {
-					if !seen[c.Name] {
-						seen[c.Name] = true
-						changed = true
-					}
-				}
-			}
+	followers := make(map[string][]string, len(idx))
+	for _, c := range s.Containers {
+		for _, d := range c.DependsOn {
+			followers[d] = append(followers[d], c.Name)
 		}
 	}
-	delete(seen, name)
+	// One BFS over the follower adjacency visits each reachable node and
+	// edge once: O(V+E) instead of the previous fixed-point O(V*E) scan.
+	seen := make(map[string]bool, len(idx))
+	queue := append([]string(nil), followers[name]...)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		queue = append(queue, followers[cur]...)
+	}
 	out := make([]string, 0, len(seen))
 	for n := range seen {
 		out = append(out, n)

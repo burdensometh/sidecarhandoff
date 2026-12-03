@@ -25,6 +25,11 @@ type Coordinator struct {
 	Handles map[string]Process
 	Output  io.Writer
 	Clock   probe.Clock
+	// Planner memoizes the dependency waves for the run's pod identity so
+	// repeated eligibility scans reuse the plan instead of rebuilding the
+	// whole dependency graph on every tick. The cache is keyed by
+	// (UID, generation), so a revised spec forces a fresh plan automatically.
+	Planner *plan.Planner
 }
 
 func NewCoordinator(run *records.Run, starter Starter, output io.Writer, clock probe.Clock) (*Coordinator, error) {
@@ -41,7 +46,7 @@ func NewCoordinator(run *records.Run, starter Starter, output io.Writer, clock p
 		clock = probe.RealClock{}
 	}
 	m := &state.Machine{Pod: run.State, Sink: run.Ledger.Append, Now: clock.Now}
-	c := &Coordinator{Run: run, Machine: m, Starter: starter, Handles: map[string]Process{}, Output: output, Clock: clock}
+	c := &Coordinator{Run: run, Machine: m, Starter: starter, Handles: map[string]Process{}, Output: output, Clock: clock, Planner: plan.NewPlanner(run.Spec)}
 	c.Probes = &probe.Controller{Scheduler: probe.Scheduler{Clock: clock}, Machine: m}
 	return c, nil
 }
@@ -56,7 +61,7 @@ func (c *Coordinator) StartEligible(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 	}
-	waves, err := plan.Waves(c.Run.Spec)
+	waves, err := c.Planner.Waves(c.Run.Spec)
 	if err != nil {
 		return nil, err
 	}
